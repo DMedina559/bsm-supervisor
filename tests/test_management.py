@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 import zipfile
 from datetime import datetime, timezone
@@ -138,6 +139,29 @@ class ManagementTests(unittest.TestCase):
         self.console = web.Console(
             self.config, self.root / "config.toml", self.token, "http://127.0.0.1:11326"
         )
+
+    def test_console_reads_token_off_the_event_loop(self):
+        caller = threading.get_ident()
+        token = transfer.private_secret(self.token)
+
+        def read_token(path):
+            self.assertEqual(path, self.token)
+            self.assertNotEqual(threading.get_ident(), caller)
+            return token
+
+        with patch.object(web, "private_secret", side_effect=read_token):
+            status, _, _ = self.request("/api/events")
+        self.assertEqual(status, 200)
+
+    def test_dashboard_status_uses_short_timeout(self):
+        backend = MagicMock()
+        backend.status.return_value = {"ActiveState": "activating"}
+        with patch.object(web, "service_backend", return_value=backend) as factory:
+            status, body, _ = self.request("/api/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["service"]["ActiveState"], "activating")
+        self.assertEqual(factory.call_args.args[0].service_timeout, 2)
+        self.assertGreater(self.config.service_timeout, 2)
 
     def request(
         self,

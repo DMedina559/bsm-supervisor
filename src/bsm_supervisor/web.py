@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -246,15 +247,23 @@ class Console:
         self.lock = threading.Lock()
         self.jobs = config.state_dir / "web-jobs"
         self.jobs.mkdir(mode=0o700, parents=True, exist_ok=True)
-        Store(config.state_dir)
+        self.store = Store(config.state_dir)
 
     def snapshot(self) -> dict:
         config = (
             Config.load(self.config_path) if self.config_path.is_file() else self.config
         )
-        store = Store(config.state_dir)
+        store = (
+            self.store
+            if config.state_dir == self.config.state_dir
+            else Store(config.state_dir)
+        )
         try:
-            status: dict = service_backend(config).status()
+            # Dashboard reads have a shorter deadline than lifecycle operations.
+            dashboard_config = replace(
+                config, service_timeout=min(config.service_timeout, 2)
+            )
+            status: dict = service_backend(dashboard_config).status()
             status = {
                 key: status.get(key)
                 for key in ("ActiveState", "SubState", "MainPID", "Result")
@@ -263,18 +272,14 @@ class Console:
             status = {"error": type(exc).__name__}
         from .deployment import information
 
-        jobs = []
-        for path in self.jobs.glob("*.json"):
-            job = read_json(path)
-            jobs.append(
-                {
-                    **job,
-                    "execution_state": (
-                        "active"
-                        if recovery_console.job_active(config, job)
-                        else "inactive"
-                    ),
-                }
+        jobs = sorted(
+            (read_json(path) for path in self.jobs.glob("*.json")),
+            key=lambda job: job.get("created_at", ""),
+            reverse=True,
+        )[:50]
+        for job in jobs:
+            job["execution_state"] = (
+                "active" if recovery_console.job_active(config, job) else "inactive"
             )
         return {
             "deployment": information(config),
@@ -289,12 +294,11 @@ class Console:
             "workflows": store.workflows(),
             "checkpoints": checkpoints.list_checkpoints(config),
             "schedules": scheduling.listing(config),
-            "jobs": sorted(
-                jobs,
-                key=lambda job: job.get("created_at", ""),
-                reverse=True,
-            )[:50],
+            "jobs": jobs,
         }
+
+    def snapshot_response(self) -> bytes:
+        return json.dumps(self.snapshot()).encode()
 
     def submit(self, value: dict) -> dict:
         args = arguments(value)
@@ -407,6 +411,7 @@ class Console:
                                     break
                                 if remaining:
                                     stream.write(data[:remaining])
+                                    stream.flush()
                                     remaining = max(0, remaining - len(data))
                             elif process.poll() is not None:
                                 # Descendants holding stdout share the deadline.
@@ -465,12 +470,25 @@ class Console:
                 os.close(lease)
                 self.lock.release()
 
+    def with_store(self, operation, *args):
+        """Open the SQLite store on the same worker as the operation."""
+        return operation(self.config, Store(self.config.state_dir), *args)
+
+    def acknowledge(self, operation, *args) -> None:
+        """Keep the action lock held until the worker finishes, even on disconnect."""
+        if not self.lock.acquire(blocking=False):
+            raise BusyError("A console action is still running")
+        try:
+            self.with_store(operation, *args)
+        finally:
+            self.lock.release()
+
     def job_output(self, job_id: str) -> dict:
         log = self.jobs / (job_id + ".log")
         with log.open("rb") as stream:
             stream.seek(max(0, os.fstat(stream.fileno()).st_size - 32768))
             output = stream.read(32768).decode("utf-8", errors="replace")
-        with Store(self.config.state_dir).connect() as db:
+        with self.store.connect() as db:
             operation = db.execute(
                 "SELECT operations.id AS operation_id, workflow_id FROM operations "
                 "JOIN events ON events.operation_id = operations.id "
@@ -510,10 +528,11 @@ class Console:
                 status, body = 400, b'{"error":"Invalid Host header"}'
             elif method == "GET" and path in STATIC_ASSETS:
                 name, media = STATIC_ASSETS[path]
-                body = (ASSETS / name).read_bytes()
+                body = await asyncio.to_thread((ASSETS / name).read_bytes)
             elif path.startswith("/api/"):
                 if not credential or not hmac.compare_digest(
-                    credential.encode(), private_secret(self.token_file)
+                    credential.encode(),
+                    await asyncio.to_thread(private_secret, self.token_file),
                 ):
                     status, body = 401, b'{"error":"Authentication required"}'
                 elif origin is not None and origin.lower() != self.origin.lower():
@@ -556,9 +575,8 @@ class Console:
                     and method == "GET"
                 ):
                     report = await asyncio.to_thread(
+                        self.with_store,
                         cleanup.inspect,
-                        self.config,
-                        Store(self.config.state_dir),
                         path.rsplit("/", 1)[1],
                     )
                     body = json.dumps(report).encode()
@@ -585,7 +603,7 @@ class Console:
                     if query and not re.fullmatch(r"before=[1-9][0-9]{0,14}", query):
                         raise ValueError("Invalid history cursor")
                     items = await asyncio.to_thread(
-                        Store(self.config.state_dir).operations,
+                        self.store.operations,
                         int(query[7:]) if query else None,
                     )
                     body = json.dumps(
@@ -602,9 +620,8 @@ class Console:
                 ):
                     body = json.dumps(
                         await asyncio.to_thread(
+                            self.with_store,
                             recovery_console.inspect_operation,
-                            self.config,
-                            Store(self.config.state_dir),
                             int(path.rsplit("/", 1)[1]),
                         )
                     ).encode()
@@ -614,9 +631,8 @@ class Console:
                 ):
                     body = json.dumps(
                         await asyncio.to_thread(
+                            self.with_store,
                             recovery_console.inspect_upgrade,
-                            self.config,
-                            Store(self.config.state_dir),
                             int(path.rsplit("/", 1)[1]),
                         )
                     ).encode()
@@ -646,7 +662,7 @@ class Console:
                         )
                     ).encode()
                 elif path == "/api/state" and method == "GET":
-                    body = json.dumps(await asyncio.to_thread(self.snapshot)).encode()
+                    body = await asyncio.to_thread(self.snapshot_response)
                 elif path == "/api/events" and method == "GET":
                     query = scope.get("query_string", b"").decode()
                     if query and not re.fullmatch(r"after=[0-9]{1,15}", query):
@@ -703,44 +719,29 @@ class Console:
                                 raise ValueError(
                                     "Inspect recovery state and confirm this action"
                                 )
-                            if not self.lock.acquire(blocking=False):
-                                raise BusyError("A console action is still running")
-                            try:
-                                if path.endswith("/cancel"):
-                                    await asyncio.to_thread(
-                                        recovery_console.cancel_update,
-                                        self.config,
-                                        Store(self.config.state_dir),
-                                        value["digest"],
-                                        self.config_path,
-                                    )
-                                else:
-                                    await asyncio.to_thread(
-                                        recovery_console.acknowledge_operation,
-                                        self.config,
-                                        Store(self.config.state_dir),
-                                        int(path.split("/")[4]),
-                                        value["digest"],
-                                    )
-                            finally:
-                                self.lock.release()
+                            if path.endswith("/cancel"):
+                                await asyncio.to_thread(
+                                    self.acknowledge,
+                                    recovery_console.cancel_update,
+                                    value["digest"],
+                                    self.config_path,
+                                )
+                            else:
+                                await asyncio.to_thread(
+                                    self.acknowledge,
+                                    recovery_console.acknowledge_operation,
+                                    int(path.split("/")[4]),
+                                    value["digest"],
+                                )
                             body = b'{"acknowledged":true}'
                         elif path.endswith("/acknowledge"):
                             if value != {"confirmed": True}:
                                 raise ValueError(
                                     "Confirm service and operation inspection"
                                 )
-                            if not self.lock.acquire(blocking=False):
-                                raise BusyError("A console action is still running")
-                            try:
-                                await asyncio.to_thread(
-                                    acknowledge,
-                                    self.config,
-                                    Store(self.config.state_dir),
-                                    path.split("/")[3],
-                                )
-                            finally:
-                                self.lock.release()
+                            await asyncio.to_thread(
+                                self.acknowledge, acknowledge, path.split("/")[3]
+                            )
                             body = b'{"acknowledged":true}'
                         else:
                             body = json.dumps(

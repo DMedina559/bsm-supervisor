@@ -6,6 +6,7 @@ import re
 import shutil
 import stat
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
 
@@ -82,17 +83,17 @@ def remove(config: Config, transfer_id: str) -> None:
     sync_directory(path.parent)
 
 
-async def upload(config: Config, headers: dict, receive) -> dict:
-    """Receive an archive incrementally; no filename or path comes from the client."""
-    if headers.get("content-type") != "application/octet-stream":
-        raise UploadError("Upload a checkpoint archive as application/octet-stream")
-    length = headers.get("content-length")
-    if length is not None and (
-        not length.isascii()
-        or not length.isdecimal()
-        or int(length) > config.web_transfer_limit
-    ):
-        raise UploadError("Upload exceeds the configured byte limit")
+async def file_io(operation, *args, **kwargs):
+    """Finish an in-flight file operation before cancellation can close its stream."""
+    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+def prepare_upload(config: Config) -> tuple[Path, int]:
     base = folder(config)
     for path in base.iterdir():
         if (
@@ -107,15 +108,62 @@ async def upload(config: Config, headers: dict, receive) -> dict:
         or used >= config.web_transfer_limit * 2
     ):
         raise UploadError("Delete staged transfers before uploading more archives")
+    return base, used
+
+
+def open_stream(
+    files: ExitStack, path: Path, flags: int, mode: str, *, remove_partial=False
+):
+    descriptor = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    if remove_partial:
+        files.callback(path.with_suffix(".json").unlink, missing_ok=True)
+        files.callback(path.unlink, missing_ok=True)
+    try:
+        stream = os.fdopen(descriptor, mode)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return files.enter_context(stream)
+
+
+def write_block(stream, base: Path, block: bytes) -> None:
+    if shutil.disk_usage(base).free < len(block) + 64 * 1024**2:
+        raise UploadError("Insufficient free space for upload")
+    stream.write(block)
+
+
+def flush_upload(stream) -> None:
+    stream.flush()
+    os.fsync(stream.fileno())
+
+
+async def upload(config: Config, headers: dict, receive) -> dict:
+    """Receive an archive incrementally; no filename or path comes from the client."""
+    if headers.get("content-type") != "application/octet-stream":
+        raise UploadError("Upload a checkpoint archive as application/octet-stream")
+    length = headers.get("content-length")
+    if length is not None and (
+        not length.isascii()
+        or not length.isdecimal()
+        or int(length) > config.web_transfer_limit
+    ):
+        raise UploadError("Upload exceeds the configured byte limit")
+    base, used = await asyncio.to_thread(prepare_upload, config)
     transfer_id = uuid4().hex
-    path = archive(config, transfer_id)
-    descriptor = os.open(
-        path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-    )
+    path = base / (transfer_id + ".bsmcheckpoint")
     count = 0
     deadline = time.monotonic() + 900
+    files = ExitStack()
     try:
-        with os.fdopen(descriptor, "wb") as stream:
+        stream = await file_io(
+            open_stream,
+            files,
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            "wb",
+            remove_partial=True,
+        )
+        try:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -130,25 +178,27 @@ async def upload(config: Config, headers: dict, receive) -> dict:
                     or used + count > config.web_transfer_limit * 2
                 ):
                     raise UploadError("Upload exceeds the configured byte limit")
-                if shutil.disk_usage(base).free < len(block) + 64 * 1024**2:
-                    raise UploadError("Insufficient free space for upload")
-                await asyncio.to_thread(stream.write, block)
+                await file_io(write_block, stream, base, block)
                 if not message.get("more_body"):
                     break
             if not count or (length is not None and count != int(length)):
                 raise UploadError("Empty or incomplete archive upload")
-            stream.flush()
-            os.fsync(stream.fileno())
-        return publish(config, transfer_id, "upload")
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+            await file_io(flush_upload, stream)
+        finally:
+            await file_io(stream.close)
+        report = await file_io(publish, config, transfer_id, "upload")
+        files.pop_all()
+        return report
+    finally:
+        await file_io(files.close)
 
 
 async def download(config: Config, transfer_id: str, send, security: list) -> None:
-    path = resolve(config, transfer_id, "download")
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(descriptor, "rb") as stream:
+    path = await asyncio.to_thread(resolve, config, transfer_id, "download")
+    files = ExitStack()
+    try:
+        stream = await file_io(open_stream, files, path, os.O_RDONLY, "rb")
+        size = await file_io(lambda: os.fstat(stream.fileno()).st_size)
         await send(
             {
                 "type": "http.response.start",
@@ -158,7 +208,7 @@ async def download(config: Config, transfer_id: str, send, security: list) -> No
                     (b"content-type", b"application/octet-stream"),
                     (
                         b"content-length",
-                        str(os.fstat(stream.fileno()).st_size).encode(),
+                        str(size).encode(),
                     ),
                     (
                         b"content-disposition",
@@ -169,6 +219,8 @@ async def download(config: Config, transfer_id: str, send, security: list) -> No
                 ],
             }
         )
-        while block := await asyncio.to_thread(stream.read, CHUNK):
+        while block := await file_io(stream.read, CHUNK):
             await send({"type": "http.response.body", "body": block, "more_body": True})
         await send({"type": "http.response.body", "body": b""})
+    finally:
+        await file_io(files.close)

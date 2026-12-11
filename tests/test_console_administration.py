@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import threading
 import unittest
 from contextlib import closing
 from dataclasses import replace
@@ -275,6 +276,44 @@ class TransferBoundaryTests(unittest.TestCase):
             self.assertEqual(
                 list(console_transfers.folder(self.config).glob("*.bsmcheckpoint")), []
             )
+
+    def test_cancelled_upload_waits_for_disk_write_before_cleanup(self):
+        release = threading.Event()
+        write = console_transfers.write_block
+
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+
+            def delayed_write(stream, base, block):
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(3):
+                    raise TimeoutError("Test did not release disk write")
+                write(stream, base, block)
+
+            async def receive():
+                return {"type": "http.request", "body": b"archive"}
+
+            with patch.object(console_transfers, "write_block", delayed_write):
+                task = asyncio.create_task(
+                    console_transfers.upload(
+                        self.config,
+                        {"content-type": "application/octet-stream"},
+                        receive,
+                    )
+                )
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=3)
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(task.done())
+                finally:
+                    release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        asyncio.run(exercise())
+        self.assertEqual(list(console_transfers.folder(self.config).iterdir()), [])
 
     def test_auth_and_origin_checked_before_upload(self):
         for auth, origin, expected in (

@@ -1,11 +1,12 @@
 'use strict';
 let token = '', cursor = 0, busy = false, session = 0, submitting = false;
 let controller = new AbortController();
+let pollingEvents = false;
 let inspectedUpgrade = null, upgradeInspection = 0, journalLoad = 0, followedJob = null;
 let inspectedInstallation = null, installationInspection = 0, currentInstallation = null;
 function lockConsole() {
   session++; controller.abort(); controller = new AbortController();
-  token=''; cursor=0; busy=false; submitting=false; followedJob=null;
+  token=''; cursor=0; busy=false; pollingEvents=false; submitting=false; followedJob=null;
   clearUpgrade();
   el('upgrade-history').replaceChildren();
   el('upgrade-inspect').disabled=true;
@@ -251,7 +252,27 @@ function renderWorkspace(state) {
   el('sidebar-installation').textContent=selected?'BSM '+selected.version:'No version selected';
   el('sidebar-version').textContent='Supervisor '+(state.supervisor?.version||'unknown');
 }
+async function refreshEvents() {
+  if (!token || pollingEvents) return;
+  pollingEvents = true;
+  const currentSession = session;
+  try {
+    const progress = await request('events?after='+cursor);
+    if (currentSession !== session || !progress.length) return;
+    cursor = progress[progress.length-1].id;
+    const lines = progress.map(event =>
+      '#'+event.operation_id+' · '+event.state+(event.detail?' · '+event.detail:'')+'\n'
+    ).join('');
+    const output = el('events');
+    output.textContent = (output.textContent+lines).slice(-20000);
+  } catch (error) {
+    if (error.name !== 'AbortError' && currentSession === session) el('error').textContent=error.message;
+  } finally {
+    if (currentSession === session) pollingEvents = false;
+  }
+}
 async function refresh() {
+  void refreshEvents();
   if (!token || busy) return;
   busy = true;
   const currentSession=session;
@@ -285,10 +306,6 @@ async function refresh() {
     renderJobs(state.jobs);
     if(typeof renderAdmin==='function')renderAdmin(state);
     el('schedules').textContent=state.schedules.length ? JSON.stringify(state.schedules,null,2) : 'No schedules configured.';
-    const progress=await request('events?after='+cursor);
-    if(currentSession!==session) return;
-    for(const event of progress) {cursor=event.id; el('events').textContent += '#'+event.operation_id+' · '+event.state+(event.detail?' · '+event.detail:'')+'\n';}
-    el('events').textContent=el('events').textContent.slice(-20000);
     const firstUnlock=el('console').hidden;
     el('login').hidden=true; el('console').hidden=false; el('logout').hidden=false;
     if(firstUnlock&&typeof el('page-title').focus==='function')el('page-title').focus({preventScroll:true});
