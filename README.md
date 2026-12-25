@@ -89,13 +89,10 @@ From a source checkout:
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install '.[dev]'
-.venv/bin/python -m black --check src tests
-.venv/bin/python -m isort --check-only src tests
-.venv/bin/python -m flake8 src tests
-.venv/bin/python -m mypy src
-.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m pip install '.[all,dev]'
 .venv/bin/pre-commit install
+.venv/bin/pre-commit run --all-files
+.venv/bin/python -m unittest discover -s tests -v
 ```
 
 CI covers Python 3.11 and 3.14, formatting, lint, type checking, and installer shell checks. Automated tests include filesystem/SQLite recovery and simulated service/provisioning boundaries. Validate startup, shutdown, networking, mounts, and recovery in a disposable container before relying on a deployment.
