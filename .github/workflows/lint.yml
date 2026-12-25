@@ -37,8 +37,6 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install dependencies
-        run: python -m pip install -e '.[dev,all]' shellcheck-py
+        run: python -m pip install -e '.[dev]'
       - name: Style, types, and shellcheck
-        run: |
-          pre-commit run --all-files
-          shellcheck scripts/*.sh scripts/lib/*.sh
+        run: pre-commit run --all-files

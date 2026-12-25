@@ -29,10 +29,6 @@ transfer = ["cryptography>=43,<52"]
 all = ["uvicorn>=0.32,<1", "cryptography>=43,<52"]
 dev = [
     "setuptools-scm>=8,<11",
-    "black>=26.10,<27",
-    "flake8>=7.4,<8",
-    "isort>=9,<10",
-    "mypy>=2.4,<3",
     "pre-commit>=4,<5",
 ]
 

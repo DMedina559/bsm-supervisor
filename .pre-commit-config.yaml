@@ -1,27 +1,55 @@
+ci:
+  autofix_prs: true
+  autoupdate_branch: dev
+  autoupdate_commit_msg: "chore: update pre-commit hooks"
+  autoupdate_schedule: weekly
+
 repos:
-  - repo: local
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        exclude: ^src/bsm_supervisor/assets/frontend/
+      - id: end-of-file-fixer
+        exclude: ^src/bsm_supervisor/assets/frontend/
+      - id: check-yaml
+      - id: check-toml
+      - id: check-added-large-files
+
+  - repo: https://github.com/psf/black-pre-commit-mirror
+    rev: 26.12.0
     hooks:
       - id: black
-        name: black
-        entry: python -m black --check src tests
-        language: system
-        pass_filenames: false
-        types: [python]
+        args: [--workers=1]
+        files: ^(src|tests)/
+
+  - repo: https://github.com/PyCQA/isort
+    rev: 9.0.2
+    hooks:
       - id: isort
-        name: isort
-        entry: python -m isort --check-only src tests
-        language: system
-        pass_filenames: false
-        types: [python]
+        files: ^(src|tests)/
+
+  - repo: https://github.com/PyCQA/flake8
+    rev: 7.5.0
+    hooks:
       - id: flake8
-        name: flake8
-        entry: python -m flake8 src tests
-        language: system
-        pass_filenames: false
-        types: [python]
+        args: [--jobs=1]
+        files: ^(src|tests)/
+
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v2.5.0
+    hooks:
       - id: mypy
-        name: mypy
-        entry: python -m mypy src
-        language: system
+        files: ^(src|tests)/
         pass_filenames: false
-        types: [python]
+        args: [src]
+        additional_dependencies:
+          - packaging>=24,<27
+          - uvicorn>=0.32,<1
+          - cryptography>=43,<52
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.11.0.1
+    hooks:
+      - id: shellcheck
+        files: ^scripts/.*\.sh$
