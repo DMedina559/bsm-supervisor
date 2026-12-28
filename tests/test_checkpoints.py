@@ -158,6 +158,43 @@ class CheckpointTests(unittest.TestCase):
                 self.checkpoint()
         self.assertEqual(checkpoints.list_checkpoints(self.config), [])
 
+    def test_nested_runtime_lock_prevents_capture_and_is_preserved_on_restore(self):
+        checkpoint_without_runtime = self.checkpoint()
+        runtime_dir = self.config.config_dir / "runtime"
+        runtime_dir.mkdir()
+        runtime_lock = runtime_dir / "web_server.lock"
+        with runtime_lock.open("wb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(ValueError, "runtime owns"):
+                self.checkpoint()
+        checkpoint_with_runtime = self.checkpoint()
+        lock_inode = runtime_lock.stat().st_ino
+        stale = runtime_dir / "stale.tmp"
+        stale.write_text("stale")
+        first = restoration.restore(self.config, self.store, checkpoint_without_runtime)
+        self.assertEqual(runtime_lock.stat().st_ino, lock_inode)
+        self.assertFalse(stale.exists())
+        restoration.cleanup(self.config, self.store, first["operation_id"])
+        restoration.restore(self.config, self.store, checkpoint_with_runtime)
+        self.assertEqual(runtime_lock.stat().st_ino, lock_inode)
+
+    def test_nested_default_database_supported_and_ambiguity_blocked(self):
+        nested = self.config.config_dir / "db" / "bedrock-server-manager.db"
+        nested.parent.mkdir()
+        self.database.rename(nested)
+        report = inspect(self.config)
+        self.assertTrue(report["supported"])
+        self.assertEqual(report["database_path"], str(nested))
+        checkpoint_id = self.checkpoint()
+        checkpoints.verify(self.config, checkpoint_id)
+
+        self.database.write_bytes(nested.read_bytes())
+        ambiguous = inspect(self.config)
+        self.assertFalse(ambiguous["supported"])
+        self.assertTrue(
+            any("Both legacy and nested" in item for item in ambiguous["blockers"])
+        )
+
     def test_active_and_unmanaged_services_are_rejected(self):
         state = self.mock_service.return_value.status.return_value
         state["ActiveState"] = "active"

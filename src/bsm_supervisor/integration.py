@@ -68,14 +68,24 @@ def inspect(config: Config) -> dict:
         bootstrap = json.loads(bootstrap_path.read_text())
         if not isinstance(bootstrap, dict):
             raise ValueError("BSM bootstrap configuration must be an object")
-    default_database = config.config_dir / DATABASE
-    url = (
-        config.bsm_db_url
-        or bootstrap.get("db_url")
-        or "sqlite:///" + str(default_database)
-    )
+    legacy_database = config.config_dir / DATABASE
+    nested_database = config.config_dir / "db" / DATABASE
+    explicit_url = config.bsm_db_url or bootstrap.get("db_url")
     database = None
-    if not isinstance(url, str) or not url.startswith(
+    if not explicit_url and legacy_database.exists() and nested_database.exists():
+        blockers.append(
+            "Both legacy and nested default SQLite databases exist; "
+            "select one with bsm_db_url"
+        )
+        url: object = None
+    else:
+        default_database = (
+            legacy_database if legacy_database.exists() else nested_database
+        )
+        url = explicit_url or "sqlite:///" + str(default_database)
+    if url is None:
+        pass
+    elif not isinstance(url, str) or not url.startswith(
         ("sqlite:///", "sqlite+aiosqlite:///")
     ):
         blockers.append("Only local file-backed SQLite checkpoints are supported")
@@ -240,7 +250,13 @@ def offline_guard(config: Config) -> Iterator[None]:
     """Hold launch and runtime locks while the managed service is stopped."""
     require_offline(config)
     maintenance = config.config_dir / "supervisor-maintenance.lock"
+    runtime_dir = config.config_dir / "runtime"
     with _file_lock(maintenance, 0o644):
         with _file_lock(config.config_dir / "web_server.lock", 0o600):
-            require_offline(config)
-            yield
+            if runtime_dir.is_dir() and not runtime_dir.is_symlink():
+                with _file_lock(runtime_dir / "web_server.lock", 0o600):
+                    require_offline(config)
+                    yield
+            else:
+                require_offline(config)
+                yield
