@@ -27,6 +27,10 @@ class AuthenticationError(RuntimeErrorBase):
     """The configured readiness credential is missing or rejected."""
 
 
+class EndpointNotFoundError(RuntimeErrorBase):
+    """The requested BSM runtime endpoint returned HTTP 404."""
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -199,6 +203,8 @@ def request(
             raise AuthenticationError(
                 "BSM readiness/shutdown authentication rejected"
             ) from None
+        if code == 404:
+            raise EndpointNotFoundError(f"BSM runtime returned HTTP {code}") from None
         raise RuntimeErrorBase(f"BSM runtime returned HTTP {code}") from None
     except (OSError, URLError, ValueError, http.client.HTTPException):
         raise RuntimeErrorBase("BSM runtime request failed") from None
@@ -235,7 +241,10 @@ def ready(config: Config, expected_version: str) -> dict:
     ):
         raise RuntimeErrorBase("BSM has not reached healthy application readiness")
     if "readiness_token" not in record:
-        info = request(record, "/api/info").get("info")
+        try:
+            info = request(record, "/api/v1/info").get("info")
+        except EndpointNotFoundError:
+            info = request(record, "/api/info").get("info")
         observed_version = info.get("app_version") if isinstance(info, dict) else None
     try:
         matches = Version(observed_version or "") == Version(expected_version)
@@ -283,7 +292,10 @@ def shutdown(config: Config) -> None:
     if status.get("ActiveState") != "active":
         raise RuntimeErrorBase("Cannot gracefully stop an unverified service state")
     record = control_record(config, status)
-    receipt = request(record, "/api/runtime/shutdown", shutdown=True)
+    try:
+        receipt = request(record, "/api/v1/runtime/shutdown", shutdown=True)
+    except EndpointNotFoundError:
+        receipt = request(record, "/api/runtime/shutdown", shutdown=True)
     if (
         receipt.get("status") != "accepted"
         or receipt.get("phase") != "stopping"
