@@ -82,6 +82,7 @@ def setup(
         if current is None and (
             (config.config_dir / "bedrock_server_manager.json").exists()
             or (config.config_dir / "bedrock-server-manager.db").exists()
+            or (config.config_dir / "db" / "bedrock-server-manager.db").exists()
         ):
             raise ValueError(
                 "Existing BSM data has no selected installation; register and activate "

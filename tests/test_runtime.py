@@ -57,9 +57,11 @@ class RuntimeTests(unittest.TestCase):
         request.side_effect = [self.healthy(), {"info": {"app_version": "4.0.0b7"}}]
         result = runtime.ready(self.config, "4.0.0b7")
         self.assertTrue(result["ready"])
+        self.assertEqual(request.call_args_list[0].args, (self.record, "/api/health"))
         self.assertEqual(
             request.call_args_list[0].kwargs, {"token": "readiness-secret"}
         )
+        self.assertEqual(request.call_args_list[1].args, (self.record, "/api/v1/info"))
         self.assertEqual(request.call_args_list[1].kwargs, {})
 
     @patch("bsm_supervisor.runtime.service_backend")
@@ -195,7 +197,140 @@ class RuntimeTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(runtime.RuntimeErrorBase, "different"):
             runtime.shutdown(self.config)
+        self.assertEqual(
+            request.call_args.args, (self.record, "/api/v1/runtime/shutdown")
+        )
         self.assertEqual(request.call_args.kwargs, {"shutdown": True})
+
+    def test_shutdown_uses_v1_and_falls_back_only_on_404(self):
+        seen = []
+        mode = {"v1_status": 202}
+        receipt = {
+            "status": "accepted",
+            "phase": "stopping",
+            "pid": self.record["pid"],
+            "instance_id": self.record["instance_id"],
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append((self.path, self.headers.get("X-BSM-Shutdown-Token")))
+                if self.path == "/api/v1/runtime/shutdown":
+                    code = mode["v1_status"]
+                elif self.path == "/api/runtime/shutdown":
+                    code = 202
+                else:
+                    code = 404
+                body = json.dumps(
+                    receipt if code == 202 else {"detail": "err"}
+                ).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            record = {**self.record, "port": server.server_port}
+            inactive = {"ActiveState": "inactive", "MainPID": "0", "Job": ""}
+            with (
+                patch("bsm_supervisor.runtime.service_backend") as service,
+                patch("bsm_supervisor.runtime.control_record", return_value=record),
+            ):
+                service.return_value.status.side_effect = [
+                    {"ActiveState": "active"},
+                    inactive,
+                ]
+                runtime.shutdown(self.config)
+                self.assertEqual(
+                    seen, [("/api/v1/runtime/shutdown", "shutdown-secret")]
+                )
+
+                seen.clear()
+                mode["v1_status"] = 404
+                service.return_value.status.side_effect = [
+                    {"ActiveState": "active"},
+                    inactive,
+                ]
+                runtime.shutdown(self.config)
+                self.assertEqual(
+                    seen,
+                    [
+                        ("/api/v1/runtime/shutdown", "shutdown-secret"),
+                        ("/api/runtime/shutdown", "shutdown-secret"),
+                    ],
+                )
+
+                seen.clear()
+                mode["v1_status"] = 401
+                service.return_value.status.side_effect = [{"ActiveState": "active"}]
+                with self.assertRaises(runtime.AuthenticationError):
+                    runtime.shutdown(self.config)
+                self.assertEqual(
+                    seen, [("/api/v1/runtime/shutdown", "shutdown-secret")]
+                )
+
+                seen.clear()
+                mode["v1_status"] = 500
+                service.return_value.status.side_effect = [{"ActiveState": "active"}]
+                with self.assertRaises(runtime.RuntimeErrorBase):
+                    runtime.shutdown(self.config)
+                self.assertEqual(
+                    seen, [("/api/v1/runtime/shutdown", "shutdown-secret")]
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_legacy_readiness_info_falls_back_only_on_404(self):
+        seen = []
+        healthy = self.healthy()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                if self.path == "/api/health":
+                    code, payload = 200, healthy
+                elif self.path == "/api/v1/info":
+                    code, payload = 404, {"detail": "not found"}
+                elif self.path == "/api/info":
+                    code, payload = 200, {"info": {"app_version": "4.0.0b7"}}
+                else:
+                    code, payload = 404, {}
+                body = json.dumps(payload).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            record = {**self.record, "port": server.server_port}
+            with (
+                patch("bsm_supervisor.runtime.service_backend") as service,
+                patch("bsm_supervisor.runtime.control_record", return_value=record),
+            ):
+                service.return_value.status.return_value = {"ActiveState": "active"}
+                result = runtime.ready(self.config, "4.0.0b7")
+                self.assertTrue(result["ready"])
+                self.assertEqual(seen, ["/api/health", "/api/v1/info", "/api/info"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_real_http_redirect_does_not_forward_credentials(self):
         seen = []

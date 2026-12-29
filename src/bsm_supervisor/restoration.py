@@ -169,6 +169,8 @@ def restore(config: Config, store: Store, checkpoint_id: str) -> dict:
             apply_metadata(staged, record["entries"])
             sync_payload(staged, record["entries"])
             # Keep config ancestors and the held runtime-lock inode in place.
+            runtime_dir = config.config_dir.resolve() / "runtime"
+            runtime_lock = runtime_dir / "web_server.lock"
             locks = {
                 config.config_dir.resolve() / name
                 for name in (
@@ -178,6 +180,8 @@ def restore(config: Config, store: Store, checkpoint_id: str) -> dict:
                     "supervisor-upgrade.required",
                 )
             }
+            if runtime_lock.exists():
+                locks.add(runtime_lock)
 
             def actions(directory: Path, new: Path, backup: Path) -> None:
                 names = sorted(
@@ -193,6 +197,22 @@ def restore(config: Config, store: Store, checkpoint_id: str) -> dict:
                     if current == workspace or current in locks:
                         continue
                     if any(current in lock.parents for lock in locks):
+                        if current == runtime_dir and not exists(replacement):
+                            if current.is_symlink() or not current.is_dir():
+                                raise ValueError(
+                                    "Checkpoint must preserve runtime-lock ancestors"
+                                )
+                            old.mkdir(parents=True, exist_ok=True)
+                            for item in sorted(current.iterdir(), key=lambda p: p.name):
+                                if item in locks:
+                                    continue
+                                plan["actions"].append(
+                                    {
+                                        "source": str(item),
+                                        "destination": str(old / item.name),
+                                    }
+                                )
+                            continue
                         if (
                             current.is_symlink()
                             or not current.is_dir()

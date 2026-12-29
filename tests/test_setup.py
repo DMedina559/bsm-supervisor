@@ -115,3 +115,24 @@ class SetupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not generated"):
             self.run_refresh()
         self.assertEqual(self.unit.read_text(), "[Service]\nExecStart=/bin/true\n")
+
+    def test_setup_rejects_existing_nested_database_without_selection(self):
+        from bsm_supervisor.setup import setup
+
+        nested = self.config.config_dir / "db" / "bedrock-server-manager.db"
+        nested.parent.mkdir(parents=True)
+        nested.write_bytes(b"")
+        with (
+            patch("bsm_supervisor.setup.os.geteuid", return_value=0),
+            patch("bsm_supervisor.setup.service_backend") as service,
+        ):
+            service.return_value.status.return_value = self.state
+            with self.assertRaisesRegex(ValueError, "Existing BSM data"):
+                setup(
+                    self.config,
+                    self.store,
+                    selector="stable",
+                    installation_id=None,
+                    user="bsm",
+                    offline=True,
+                )
